@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import httpx
@@ -129,7 +130,7 @@ async def run_ab(generator, traces, args):
             restart_services(MOCK_SERVICES)
             await wait_mocks(MOCK_PORTS)
             await wait_ready(url, timeout=60.0)
-            seed = args.seed + hash(shape) % 1000
+            seed = args.seed + zlib.crc32(shape.encode()) % 1000
             results[(shape, name)] = await run_trace(url, trace, args.rate, seed)
     return results
 
@@ -170,7 +171,7 @@ def save_results(outdir, results, sweep):
     outdir.mkdir(parents=True, exist_ok=True)
     payload = {
         "results": {
-            f"{shape}/{policy}": {key: value for key, value in run.items() if key not in ("ttft_samples", "e2e_samples")}
+            f"{shape}/{policy}": {key: value for key, value in run.items() if key not in ("records", "ttft_samples", "e2e_samples")}
             for (shape, policy), run in results.items()
         },
         "sweep": sweep,

@@ -8,6 +8,7 @@ blocks, tokens, requests) are exact per run.
 """
 
 import asyncio
+import json
 import math
 import random
 import re
@@ -15,7 +16,8 @@ import time
 
 import httpx
 
-METRIC_LINE = re.compile(r"^(\w+)(?:\{([^}]*)\})?\s+([\d.eE+\-]+|NaN)$")
+METRIC_LINE = re.compile(r"^([\w:]+)(?:\{(.*)\})?\s+([\d.eE+\-]+|NaN)$")
+LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
 MAX_TOKENS = 32
 MODEL = "mock-vllm"
@@ -33,11 +35,7 @@ def parse_metrics(text):
         name, labels_text, value = match.groups()
         labels = ()
         if labels_text:
-            pairs = []
-            for pair in labels_text.split(","):
-                key, val = pair.split("=", 1)
-                pairs.append((key.strip(), val.strip().strip('"')))
-            labels = tuple(sorted(pairs))
+            labels = tuple(sorted(LABEL.findall(labels_text)))
         out[(name, labels)] = float(value)
     return out
 
@@ -77,8 +75,31 @@ def percentile(values, p):
     return ordered[index]
 
 
-async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2):
+def parse_event(line):
+    """Decode one SSE line; None for blanks, comments and `[DONE]`."""
+    if not line.startswith("data:"):
+        return None
+    data = line[len("data:"):].strip()
+    if data == "[DONE]":
+        return None
+    try:
+        return json.loads(data)
+    except json.JSONDecodeError:
+        return None
+
+
+def has_content(event):
+    return any(
+        (choice.get("delta") or {}).get("content") for choice in event.get("choices") or []
+    )
+
+
+async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2,
+                    model=MODEL, max_tokens=MAX_TOKENS, extra_body=None):
     """Replay `trace` against `base_url` at a Poisson arrival rate.
+
+    `ttft` is the time to the first SSE event; `ttft_token` is the time to the
+    first event that carries text, which is the one to compare across engines.
 
     Returns a dict with per-request samples, percentiles, throughput, hit
     rates, and the sampled per-worker load imbalance.
@@ -116,14 +137,19 @@ async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2):
             # `due` is an absolute monotonic timestamp; sleep the remaining gap.
             await asyncio.sleep(max(0.0, due - time.monotonic()))
             body = {
-                "model": MODEL,
+                "model": model,
                 "messages": item["messages"],
-                "max_tokens": MAX_TOKENS,
+                "max_tokens": max_tokens,
                 "stream": True,
+                **(extra_body or {}),
             }
             record = {
                 "index": index,
+                "sent_at": due - start_time,
+                "worker": None,
+                "usage": None,
                 "ttft": float("nan"),
+                "ttft_token": float("nan"),
                 "e2e": float("nan"),
                 "tokens": 0,
                 "matched": -1,
@@ -135,6 +161,7 @@ async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2):
                     "POST", f"{base_url}/v1/chat/completions", json=body
                 ) as response:
                     headers = response.headers
+                    record["worker"] = headers.get("x-router-worker")
                     record["matched"] = int(headers.get("x-router-matched-prefix", -1))
                     record["engine_hit"] = int(headers.get("x-kv-prefix-hit", -1))
                     ttft = None
@@ -142,8 +169,15 @@ async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2):
                     async for line in response.aiter_lines():
                         if line.startswith("data:") and ttft is None:
                             ttft = time.monotonic() - due
-                        if '"content"' in line:
+                        event = parse_event(line)
+                        if event is None:
+                            continue
+                        if has_content(event):
+                            if tokens == 0:
+                                record["ttft_token"] = time.monotonic() - due
                             tokens += 1
+                        if event.get("usage"):
+                            record["usage"] = event["usage"]
                     end = time.monotonic()
                     record["ttft"] = ttft if ttft is not None else end - due
                     record["e2e"] = end - due
@@ -215,6 +249,7 @@ async def run_trace(base_url, trace, rate, seed, sampler_interval=0.2):
 
     return {
         "base_url": base_url,
+        "records": records,
         "requests": len(trace),
         "ok": ok,
         "statuses": {str(status): statuses.count(status) for status in set(statuses)},

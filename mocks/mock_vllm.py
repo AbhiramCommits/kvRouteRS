@@ -42,16 +42,25 @@ def _env_int(name, default):
     return int(value) if value else default
 
 
+def _env_float(name, default):
+    value = os.environ.get(name)
+    return float(value) if value else default
+
+
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else _env_int("MOCK_PORT", 8001)
 PREFIX_CACHE_CAP = (
     int(sys.argv[2]) if len(sys.argv) > 2 else _env_int("MOCK_PREFIX_CAP", 2048)
 )
 
-BASE_TTFT_SECONDS = 0.05            # fixed per-request overhead
-PREFILL_SECONDS_PER_TOKEN = 0.005   # simulated prefill cost per prompt token
-INTER_TOKEN_SECONDS = 0.03          # simulated decode step
+# fixed per-request overhead
+BASE_TTFT_SECONDS = _env_float("MOCK_BASE_TTFT_SECONDS", 0.05)
+# simulated prefill cost per prompt token (this mock's tokens are words)
+PREFILL_SECONDS_PER_TOKEN = _env_float("MOCK_PREFILL_SECONDS_PER_TOKEN", 0.005)
+# simulated decode step
+INTER_TOKEN_SECONDS = _env_float("MOCK_INTER_TOKEN_SECONDS", 0.03)
 DECODE_DISPATCH_SECONDS = 0.005     # fixed delay before the first decode token
-PREFIX_HIT_SPEEDUP = 0.8            # fraction of prefill cost avoided on a full hit
+# fraction of prefill cost avoided on a full hit
+PREFIX_HIT_SPEEDUP = _env_float("MOCK_PREFIX_HIT_SPEEDUP", 0.8)
 DEFAULT_MAX_TOKENS = 16
 MAX_TOKENS_CAP = 256
 # Mirrors router-core's default prompt_block_chars.

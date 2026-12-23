@@ -2,6 +2,7 @@
 //! the real-engine e2e test) can drive the router in-process.
 
 pub mod api;
+pub mod completion;
 pub mod discovery;
 pub mod engine_metrics;
 pub mod health;
