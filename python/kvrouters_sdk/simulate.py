@@ -1,4 +1,4 @@
-"""In-process routing simulation for tuning weights without any backends."""
+"""Approximate, in-process routing simulation for tuning weights without backends."""
 
 from __future__ import annotations
 
@@ -26,6 +26,12 @@ def simulate(
     the predicted hit rate here is exactly what the server-side router would
     predict for the same trace — no backends, no network. Useful for tuning
     `cache_weight`/`load_weight` (and block size) before deploying.
+
+    This is an approximation. Requests are routed one at a time, engine caches
+    never evict, and no latency is modelled. When the prompts do not fit in the
+    engines' caches the real hit rate is lower (0.55 on vLLM against a predicted
+    0.84 for round-robin in one run), and nothing here predicts TTFT.
+    Measurements on vLLM are in ``docs/BENCHMARKS.md``.
 
     Returns a dict with at least:
       - ``predicted_hit_rate``: matched blocks / prompt blocks over the trace

@@ -76,7 +76,7 @@ this.
 engine-side eviction or out-of-band traffic make entries wrong in either
 direction, and the worst case is a mis-route that pays a prefill — never a
 wrong answer. TTL, LRU cap, and purge-on-death keep the belief bounded;
-`kvrouter_hit_rate_prediction_error` keeps it honest.
+`kvrouter_hit_rate_prediction_error` measures how wrong it is.
 
 ## Disaggregated flow
 
@@ -122,7 +122,7 @@ the tripwire for this; a persistently positive
 `kvrouter_hit_rate_prediction_error` means TTLs should shrink or the engine
 cache is undersized.
 
-**Split-brain across router replicas.** This is the honest weak point: each
+**Split-brain across router replicas.** This is the weak point: each
 router replica keeps its own belief index, so N replicas each know ~1/N of
 the cache residency, and hit rates drop as the Deployment scales. Two router
 replicas also never disagree dangerously — decisions are independent and the

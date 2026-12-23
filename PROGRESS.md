@@ -4,14 +4,7 @@ Branch: `fix/kvrouters`
 
 ## Done
 
-- Failure handling, without a GPU: `crates/router-server/tests/failover.rs` kills
-  a worker mid-stream, then checks detection, rerouting, and affinity after it
-  returns. The run against real vLLM is still to do.
-
-## In progress
-
-- **Real vLLM workers.** Problems found by reading the code against vLLM 0.35.0,
-  fixed and covered by tests that need no GPU:
+- **Real vLLM workers.** Two vLLM 0.35.0 workers behind the router. Fixed on the way:
   - The hit-rate gauge the router scraped no longer exists; vLLM now exports hit
     and query counters. Both are supported.
   - Token counts included vLLM's empty first chunk, and were 0 for non-streaming
@@ -20,22 +13,28 @@ Branch: `fix/kvrouters`
   - A stream broken by a dying worker was never counted as an error.
   - Health probes ran one after another with a 120 s timeout, so one hung worker
     could hide another's death.
-- **Policy benchmark, simulator calibration, failover on vLLM.** Scripts are
-  written (`bench/vllm_bench.py`, `bench/calibrate_mock.py`,
-  `bench/vllm_failover.py`) and have been exercised only against a local
-  stand-in. No real measurements yet.
+- **Policy benchmark.** Three policies, three workloads, three repeats, plus a
+  saturated run and a run with a larger cache.
+- **Simulator.** Calibrated against vLLM and labelled approximate: hit rates match,
+  latency under load does not.
+- **Failure handling.** `crates/router-server/tests/failover.rs` covers it without a
+  GPU; `bench/vllm_failover.py` killed and restarted a real vLLM worker under load.
+- **README.** Rewritten around the measured results.
 
-## Waiting
+Numbers and commands are in `docs/BENCHMARKS.md`; result files are in
+`bench/results/vllm/` and `bench/results/mock_calibrated/`.
 
-- A 24 GB Community Cloud GPU (RTX A5000 or RTX 4090) with CUDA 13.0 or newer.
+GPU time: RTX 4090 on RunPod, last pod 38 minutes, about $0.57.
 
-## Not started
+## Blocked
 
-- README restructure, which needs the real results.
+Nothing.
 
-## Known limits, not changed
+## Open questions
 
-- `ChatMessage` accepts plain-text `content` only: content parts are rejected
-  and `tool_calls` / `name` on a message are dropped when proxied.
-- Requests sent to a dead worker before the next health probe fail with 502;
-  the router does not retry them elsewhere.
+- After a worker returns, cache affinity can leave it idle: it received none of the
+  next 1,903 requests. Fixing this means changing the scoring or the tie-break.
+- Requests sent to a dead worker before the next health probe fail with 502; the
+  router does not retry them elsewhere.
+- `ChatMessage` accepts plain-text `content` only: content parts are rejected and
+  `tool_calls` / `name` on a message are dropped when proxied.

@@ -1,7 +1,10 @@
 /target
 mocks/.venv/
 bench/.venv/
-bench/results/
+bench/results/*
+!bench/results/vllm/
+!bench/results/mock_calibrated/
+bench/results/**/*.log
 python/.venv/
 __pycache__/
 *.pyc

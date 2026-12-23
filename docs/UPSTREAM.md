@@ -1,38 +1,34 @@
 # Upstream observations
 
 Three concrete gaps worth filing as issues or discussions against vLLM or
-SGLang, each with the evidence this repository gathered. Feel free to take
-these upstream.
+SGLang, each with what this repository found. Feel free to take these upstream.
 
-## 1. vLLM: prefix-cache hit rate is a process-wide gauge — routers need per-request feedback
+## 1. vLLM: cached tokens are per request, but not attributable to blocks
 
-**What we found.** `vllm:gpu_prefix_cache_hit_rate` is one cumulative,
-process-wide gauge with no labels beyond `model_name`. A router that wants to
-*learn* which prefixes a specific worker holds must infer them from its own
-dispatch history, because the engine reports nothing per request and nothing
-per prefix.
+**What we found.** vLLM 0.35.0 exports two process-wide counters in tokens,
+`vllm:prefix_cache_queries_total` and `vllm:prefix_cache_hits_total` (older
+releases had a gauge, `vllm:gpu_prefix_cache_hit_rate`), and can return
+`usage.prompt_tokens_details.cached_tokens` per request. Neither says which
+prefix blocks were resident, so a router can tell that a prediction was wrong but
+not which entries to drop.
 
-**Evidence.**
-- `crates/router-server/tests/vllm_e2e.rs` documents a 0.30 tolerance between
-  the router's predicted hit rate (512-character blocks) and the gauge's
-  token-block rate — the tolerance *is* the granularity gap.
-- Our mock had to invent a per-request header (`x-kv-prefix-hit`) so the
-  router's belief index can be scored against engine truth; real vLLM offers
-  no equivalent, which is why `kvrouter_hit_rate_prediction_error` can only
-  be computed from the aggregate gauge in production.
+**In this repository.**
+- Under round-robin on a RAG workload the router predicted a hit rate of 0.84
+  while vLLM measured 0.55 (`bench/results/vllm/tight-rag.json`): the engines had
+  evicted documents the router still credited.
+- `crates/router-server/tests/vllm_e2e.rs` allows a 0.30 gap between the router's
+  rate over 512-character blocks and vLLM's rate over tokens.
 
-**Suggestion.** Expose per-request prefix-hit metadata (matched block count /
-block ids — `usage.prompt_tokens_details.cached_tokens` is close but token-
-not block-granular), and label the `/metrics` gauge by at least model and
-engine instance so a router can attribute hits to workers.
+**Suggestion.** Return the hash of the last cached block with each response, or
+publish evictions, so that a router can correct its index.
 
 ## 2. SGLang: radix-cache hit-rate metrics are not stable or documented
 
 **What we found.** While vLLM has one documented series, SGLang's `/metrics`
 radix-cache series names vary by build, and we could not pin a stable name.
 
-**Evidence.**
-- `deploy/sglang/README.md` says, verbatim: "the exact series names vary by
+**In this repository.**
+- `deploy/sglang/README.md` says "the exact series names vary by
   build. Check `/metrics` on your build and point the router at the hit-rate
   metric" — which is why `engine_cache_hit_metric` is configurable
   (`crates/router-core/src/config.rs`), an indirection that exists only
@@ -51,12 +47,12 @@ timeout (TTL), by observation (the aggregate gauge), or by proxy (purging on
 pod death). Every stale belief costs a redundant prefill, and the router
 cannot distinguish engine-side eviction from a cold cache.
 
-**Evidence.**
+**In this repository.**
 - The disaggregated benchmark row: the router predicted 0.656 hit rate
   against the prefill pool while the engines actually served 0.000 — the
   2-replica prefill pool could not hold the 177-block working set, and the
   router had no way to know until the engine metric said so
-  (`docs/BENCHMARKS.md`, disaggregated row).
+  (simulated workers; `docs/BENCHMARKS.md`, disaggregated row).
 - The router's entire stale-entry machinery — TTL (300s default), LRU cap,
   purge-on-worker-death, and `kvrouter_hit_rate_prediction_error` — exists as
   compensation for this missing API (`docs/ARCHITECTURE.md`, "Failure modes").

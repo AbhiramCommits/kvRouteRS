@@ -4,6 +4,8 @@ Implements just enough of an OpenAI-compatible surface for kvRouteRS to proxy:
 
     GET  /health
     GET  /v1/models
+    GET  /metrics               (vLLM's two prefix-cache counters)
+    POST /reset_prefix_cache
     POST /v1/chat/completions   (streaming, non-streaming, plus prefill-only
                                  and decode-only phases for disaggregated mode)
 
@@ -24,7 +26,6 @@ Environment: MOCK_PORT, MOCK_PREFIX_CAP
 import asyncio
 import hashlib
 import json
-import math
 import os
 import random
 import re
@@ -34,7 +35,7 @@ import uuid
 from collections import OrderedDict
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 
 def _env_int(name, default):
@@ -83,6 +84,9 @@ app = FastAPI(title="mock-vllm")
 # layout; the capacity is in blocks so residency behaves like an engine with a
 # block-based KV cache.
 prefix_cache = OrderedDict()
+
+# Cumulative prompt tokens, exported under vLLM's counter names.
+cache_tokens = {"hits": 0.0, "queries": 0.0}
 
 
 def tokenize(text):
@@ -169,6 +173,23 @@ async def models():
     }
 
 
+@app.get("/metrics")
+async def metrics():
+    label = f'{{model_name="{MODEL_ID}"}}'
+    return PlainTextResponse(
+        "# TYPE vllm:prefix_cache_queries_total counter\n"
+        f"vllm:prefix_cache_queries_total{label} {cache_tokens['queries']}\n"
+        "# TYPE vllm:prefix_cache_hits_total counter\n"
+        f"vllm:prefix_cache_hits_total{label} {cache_tokens['hits']}\n"
+    )
+
+
+@app.post("/reset_prefix_cache")
+async def reset_prefix_cache():
+    prefix_cache.clear()
+    return {"success": True}
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     phase = request.headers.get("x-router-phase", "full")
@@ -186,7 +207,8 @@ async def chat_completions(request: Request):
 
     tokens = prompt_tokens(messages)
     prompt_count = len(tokens)
-    prefill_seconds = BASE_TTFT_SECONDS + PREFILL_SECONDS_PER_TOKEN * prompt_count
+    cache_tokens["queries"] += prompt_count
+    cache_tokens["hits"] += prompt_count * hit_fraction
     ttft_seconds = BASE_TTFT_SECONDS + PREFILL_SECONDS_PER_TOKEN * prompt_count * (
         1 - PREFIX_HIT_SPEEDUP * hit_fraction
     )
@@ -238,6 +260,14 @@ async def chat_completions(request: Request):
                 await asyncio.sleep(INTER_TOKEN_SECONDS)
                 yield f"data: {json.dumps(completion_chunk(chat_id, model, created, {'content': piece}, None))}\n\n"
             yield f"data: {json.dumps(completion_chunk(chat_id, model, created, {}, 'stop'))}\n\n"
+            if (body.get("stream_options") or {}).get("include_usage"):
+                usage = {
+                    "prompt_tokens": prompt_count,
+                    "completion_tokens": len(words),
+                    "total_tokens": prompt_count + len(words),
+                }
+                chunk = {**completion_chunk(chat_id, model, created, {}, None), "choices": [], "usage": usage}
+                yield f"data: {json.dumps(chunk)}\n\n"
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(

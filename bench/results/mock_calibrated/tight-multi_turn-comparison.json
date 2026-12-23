@@ -1,0 +1,43 @@
+{
+ "mock_cache_blocks": 520,
+ "real": {
+  "multi_turn/round_robin": {
+   "ttft_p50": 0.12166771129705012,
+   "ttft_p99": 1.761084439465776,
+   "vllm_hit_rate": 0.061200865670139416,
+   "requests_per_s": 10.981926305003666
+  },
+  "multi_turn/least_loaded": {
+   "ttft_p50": 0.08213046798482537,
+   "ttft_p99": 1.3763914601877332,
+   "vllm_hit_rate": 0.25544537740816514,
+   "requests_per_s": 11.181191036443746
+  },
+  "multi_turn/cache_aware": {
+   "ttft_p50": 0.05787720647640526,
+   "ttft_p99": 1.543691630475223,
+   "vllm_hit_rate": 0.4829975505880795,
+   "requests_per_s": 11.230986222488847
+  }
+ },
+ "mock": {
+  "multi_turn/round_robin": {
+   "ttft_p50": 0.058204044587910175,
+   "ttft_p99": 0.11324398824945092,
+   "vllm_hit_rate": 0.055489994936469736,
+   "requests_per_s": 11.937087050552075
+  },
+  "multi_turn/least_loaded": {
+   "ttft_p50": 0.045083006378263235,
+   "ttft_p99": 0.11234648991376162,
+   "vllm_hit_rate": 0.27513077096995264,
+   "requests_per_s": 11.936253547816357
+  },
+  "multi_turn/cache_aware": {
+   "ttft_p50": 0.04137383587658405,
+   "ttft_p99": 0.1131110149435699,
+   "vllm_hit_rate": 0.5068076959229988,
+   "requests_per_s": 11.938436730875878
+  }
+ }
+}
