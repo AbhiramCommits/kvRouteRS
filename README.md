@@ -162,9 +162,15 @@ vLLM side and backpressure on the transfer queue; see
 
 ## What I learned
 
-- TODO
-- TODO
-- TODO
+- **Cache-aware routing pays off only under cache pressure.** On the RAG workload it cut the median time to first token from 121
+  to 49 ms. With almost four times the cache per worker, all three policies performed the same.
+- **Medians can hide what doesn't improve.** Chat got faster at the median, but its p99 did not change measurably.
+- **Affinity can starve a healthy worker.** After I killed and restarted a worker, it got none of the next 1,903 requests, because
+  the other one held every cached prefix.
+- **A mock can be right about one thing and wrong about another.** Mine reproduces the cache hit rates but not latency under load,
+  so I use it only for hit rates.
+- **Real engines find integration bugs.** Running vLLM showed that a metric I read no longer existed, that my token counts were
+  wrong, and that streams cut off by a dying worker were never counted as errors.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 Licensed under [Apache-2.0](LICENSE).
