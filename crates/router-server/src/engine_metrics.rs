@@ -29,7 +29,7 @@ pub fn spawn_engine_metrics_scraper(state: AppState) {
                     Ok(response) if response.status().is_success() => match response.text().await {
                         Ok(text) => {
                             if let Some(rate) =
-                                crate::prometheus_text::find_metric(&text, &metric_name)
+                                crate::prometheus_text::find_cache_hit_rate(&text, &metric_name)
                             {
                                 crate::metrics::set_engine_cache_hit_rate(&worker.url, rate);
                                 if let Some(predicted) =

@@ -11,9 +11,12 @@
 //! Assumes the vLLM server from `deploy/vllm/serve.sh` is running, i.e.:
 //!
 //! ```bash
-//! python -m vllm.entrypoints.openai.api_server \
-//!   --model Qwen/Qwen2.5-0.5B-Instruct --enable-prefix-caching --port 8000
+//! vllm serve Qwen/Qwen2.5-0.5B-Instruct --enable-prefix-caching --port 8000
 //! ```
+//!
+//! Set `VLLM_MODEL` if the server runs a different model. The hit rate is taken
+//! from vLLM's prefix-cache counters over this test's own requests, so a server
+//! that has already handled other traffic gives the same answer.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +25,7 @@ use router_core::{
     ChatCompletionRequest, ChatMessage, Pool, Router, RouterConfig, RoutingPolicy, WorkerConfig,
     WorkerRegistry,
 };
-use router_server::prometheus_text::find_metric;
+use router_server::prometheus_text::find_cache_counters;
 
 /// Tolerance between the router's predicted (512-character-block) hit rate and
 /// vLLM's reported (16-token-block) hit rate. The two granularities never
@@ -35,9 +38,29 @@ const HIT_RATE_TOLERANCE: f64 = 0.30;
 
 const REQUESTS: usize = 40;
 
-fn request(system: &str, suffix: &str) -> ChatCompletionRequest {
+/// vLLM's cumulative (hit tokens, queried tokens).
+async fn cache_counters(client: &reqwest::Client, base: &str) -> (f64, f64) {
+    let text = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("metrics fetch")
+        .error_for_status()
+        .expect("metrics endpoint should return 200")
+        .text()
+        .await
+        .expect("metrics body");
+    find_cache_counters(&text).unwrap_or_else(|| {
+        panic!(
+            "vllm:prefix_cache_{{hits,queries}}_total not found on {base}/metrics; \
+             is vLLM started with --enable-prefix-caching?"
+        )
+    })
+}
+
+fn request(model: &str, system: &str, suffix: &str) -> ChatCompletionRequest {
     ChatCompletionRequest {
-        model: "Qwen/Qwen2.5-0.5B-Instruct".to_string(),
+        model: model.to_string(),
         messages: vec![
             ChatMessage {
                 role: "system".to_string(),
@@ -75,6 +98,9 @@ async fn predicted_hit_rate_tracks_vllm() {
     let vllm_url =
         std::env::var("VLLM_URL").unwrap_or_else(|_| "http://127.0.0.1:8000".to_string());
 
+    let model =
+        std::env::var("VLLM_MODEL").unwrap_or_else(|_| "Qwen/Qwen2.5-0.5B-Instruct".to_string());
+
     let config = RouterConfig {
         workers: vec![WorkerConfig {
             url: vllm_url.clone(),
@@ -108,10 +134,12 @@ async fn predicted_hit_rate_tracks_vllm() {
                   economy depends on prefix caches. "
         .repeat(30);
 
+    let (hits_before, queries_before) = cache_counters(&client, &vllm_url).await;
     let mut predicted_hits = 0u64;
     let mut predicted_blocks = 0u64;
     for i in 0..REQUESTS {
         let req = request(
+            &model,
             &system,
             &format!("Question {i}: what is the weather in Kvropolis?"),
         );
@@ -134,23 +162,9 @@ async fn predicted_hit_rate_tracks_vllm() {
 
     let predicted = predicted_hits as f64 / predicted_blocks as f64;
 
-    let metrics_text = client
-        .get(format!("{vllm_url}/metrics"))
-        .send()
-        .await
-        .expect("metrics fetch")
-        .error_for_status()
-        .expect("metrics endpoint should return 200")
-        .text()
-        .await
-        .expect("metrics body");
-    let reported =
-        find_metric(&metrics_text, "vllm:gpu_prefix_cache_hit_rate").unwrap_or_else(|| {
-            panic!(
-                "vllm:gpu_prefix_cache_hit_rate not found on {vllm_url}/metrics; \
-             is vLLM started with --enable-prefix-caching?"
-            )
-        });
+    let (hits_after, queries_after) = cache_counters(&client, &vllm_url).await;
+    let reported = (hits_after - hits_before) / (queries_after - queries_before);
+    println!("predicted {predicted:.3}, vLLM-reported {reported:.3}");
 
     assert!(
         predicted > 0.6,

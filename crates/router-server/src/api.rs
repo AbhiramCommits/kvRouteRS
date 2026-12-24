@@ -10,13 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{unfold, Stream, StreamExt};
+use futures_util::TryStreamExt;
 use router_core::{
     chain_hash, ChatCompletionRequest, InflightGuard, Pool, RouterError, RoutingPolicy, Worker,
 };
 use serde_json::{json, Value};
 use tracing::{error, info, info_span, warn, Instrument};
 
-use crate::{metrics, state::AppState};
+use crate::{completion::CompletionMeter, metrics, state::AppState};
 
 /// Errors surfaced over HTTP. Maps onto OpenAI-style `{"error": {...}}` bodies.
 #[derive(Debug)]
@@ -187,21 +188,21 @@ struct ProxyStreamState {
     inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     telemetry: RequestTelemetry,
     upstream_prefix_hit: Option<String>,
-    /// Non-streaming responses cannot be token-counted without buffering, so
-    /// we fall back to the upstream's `x-completion-tokens` header.
+    /// The upstream's `x-completion-tokens` header, if it sent one. Used only
+    /// when the body itself carries no token count.
     completion_tokens: Option<u64>,
     streaming: bool,
-    done_seen: bool,
+    meter: CompletionMeter,
+    done_sent: bool,
     first_chunk_after: Option<Duration>,
-    /// Tokens counted from streamed `delta.content` chunks.
-    tokens: u64,
     errored: bool,
 }
 
 /// Stream the upstream body back to the client without buffering the whole
 /// response. In streaming mode, guarantees the SSE stream is terminated with
-/// `data: [DONE]` even if the upstream omits it, and counts tokens from the
-/// `delta.content` chunks. Emits the per-request log record and metrics (TTFT,
+/// `data: [DONE]` even if the upstream omits it, and meters tokens as they pass.
+/// An upstream that dies mid-stream is reported to the client as a broken body,
+/// never as a clean end of stream. Emits the per-request log record and metrics (TTFT,
 /// total latency, tokens, ...) — and drops the in-flight guard — once the body
 /// is fully drained.
 fn proxy_stream(
@@ -217,23 +218,21 @@ fn proxy_stream(
         upstream_prefix_hit,
         completion_tokens,
         streaming,
-        done_seen: false,
+        meter: CompletionMeter::new(streaming),
+        done_sent: false,
         first_chunk_after: None,
-        tokens: 0,
         errored: false,
     };
     unfold(state, |mut state| async move {
+        if state.errored {
+            return None;
+        }
         match state.inner.next().await {
             Some(Ok(chunk)) => {
                 if state.first_chunk_after.is_none() {
                     state.first_chunk_after = Some(state.telemetry.started.elapsed());
                 }
-                if state.streaming && !state.done_seen && chunk_contains_done(&chunk) {
-                    state.done_seen = true;
-                }
-                if state.streaming {
-                    state.tokens += count_content_chunks(&chunk);
-                }
+                state.meter.observe(&chunk);
                 Some((Ok(chunk), state))
             }
             Some(Err(error)) => {
@@ -244,28 +243,22 @@ fn proxy_stream(
                     "upstream stream error"
                 );
                 state.errored = true;
+                metrics::record_request(&state.telemetry.worker.url, state.telemetry.policy, 502);
                 Some((Err(io::Error::other(error.to_string())), state))
             }
             None => {
-                if state.streaming && !state.done_seen {
-                    state.done_seen = true;
+                if state.streaming && !state.meter.done_seen() && !state.done_sent {
+                    state.done_sent = true;
                     Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), state))
-                } else if state.errored {
-                    metrics::record_request(
-                        &state.telemetry.worker.url,
-                        state.telemetry.policy,
-                        502,
-                    );
-                    None
                 } else {
                     let ttft = state
                         .first_chunk_after
                         .unwrap_or_else(|| state.telemetry.started.elapsed());
-                    let tokens = if state.streaming {
-                        state.tokens
-                    } else {
-                        state.completion_tokens.unwrap_or(0)
-                    };
+                    let tokens = state
+                        .meter
+                        .tokens()
+                        .or(state.completion_tokens)
+                        .unwrap_or(0);
                     state.telemetry.finish(
                         ttft,
                         state.telemetry.started.elapsed(),
@@ -277,20 +270,6 @@ fn proxy_stream(
             }
         }
     })
-}
-
-fn chunk_contains_done(chunk: &[u8]) -> bool {
-    chunk.windows(12).any(|window| window == b"data: [DONE]")
-}
-
-/// Count streamed `delta.content` events; in the mock's SSE format each event
-/// carries exactly one token.
-fn count_content_chunks(chunk: &[u8]) -> u64 {
-    const MARKER: &[u8] = b"\"content\"";
-    chunk
-        .windows(MARKER.len())
-        .filter(|window| *window == MARKER)
-        .count() as u64
 }
 
 fn prefix_hit_header(upstream: &reqwest::Response) -> Option<String> {
@@ -307,6 +286,32 @@ fn completion_tokens_header(upstream: &reqwest::Response) -> Option<u64> {
         .get("x-completion-tokens")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// Pass an engine's 4xx through unchanged. The request was at fault (unknown
+/// model, prompt over the context limit, ...), so the client needs the engine's
+/// own explanation and must not be invited to retry as it would after a 502.
+fn forward_client_error(
+    upstream: reqwest::Response,
+    worker: &Worker,
+    request_id: &str,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(upstream.status())
+        .header("x-request-id", request_id)
+        .header("x-router-worker", &worker.url);
+    if let Some(content_type) = upstream.headers().get(header::CONTENT_TYPE) {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    let body = Body::from_stream(upstream.bytes_stream().map_err(io::Error::other));
+    builder.body(body).unwrap_or_else(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            error.to_string(),
+        )
+        .into_response()
+    })
 }
 
 /// Build the client-facing response around an upstream body stream, forwarding
@@ -486,6 +491,14 @@ async fn serve_proxied(
             status = upstream.status().as_u16(),
             "upstream rejected request"
         );
+        if upstream.status().is_client_error() {
+            metrics::record_request(
+                &worker.url,
+                state.router.policy(),
+                upstream.status().as_u16(),
+            );
+            return Ok(forward_client_error(upstream, &worker, request_id));
+        }
         metrics::record_request(&worker.url, state.router.policy(), 502);
         return Err(ApiError::upstream(
             &worker,

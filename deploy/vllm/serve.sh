@@ -1,27 +1,29 @@
 #!/usr/bin/env bash
-# Launch vLLM with prefix caching for the kvRouteRS router.
+# Launch one vLLM worker with prefix caching for the kvRouteRS router.
 #
-# Tested against: vLLM v0.6.4.post1 (flags verified against the upstream
-# documentation for that release; this machine has no GPU, so the command was
-# not executed here — run tests/vllm_e2e.rs on a GPU host to validate).
+#   PORT=8001 deploy/vllm/serve.sh
 #
-# Key flag:
-#   --enable-prefix-caching   enables the block-level prefix cache, which is
-#                             what makes cache-aware routing measurable.
-# The cache hit rate is reported on /metrics as:
-#   vllm:gpu_prefix_cache_hit_rate
-# (older builds may report a different name; set `engine_cache_hit_metric`
-# in the router config to match your build).
+# To put several workers on one GPU, give each its own PORT and set KV_CACHE_BYTES
+# so they do not all size their cache from the same free memory.
+#
+# VLLM_SERVER_DEV_MODE=1 adds /reset_prefix_cache, which the benchmarks use. Do
+# not set it on a server that untrusted clients can reach.
 set -euo pipefail
 
 MODEL="${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
 PORT="${PORT:-8000}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
 
-python -m pip install "vllm==0.6.4.post1"
+args=(
+  --port "$PORT"
+  --enable-prefix-caching
+  --enable-prompt-tokens-details
+  --max-model-len "$MAX_MODEL_LEN"
+  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
+)
+if [[ -n "${KV_CACHE_BYTES:-}" ]]; then
+  args+=(--kv-cache-memory-bytes "$KV_CACHE_BYTES")
+fi
 
-exec python -m vllm.entrypoints.openai.api_server \
-  --model "$MODEL" \
-  --port "$PORT" \
-  --enable-prefix-caching \
-  --max-model-len 8192 \
-  --gpu-memory-utilization 0.85
+exec vllm serve "$MODEL" "${args[@]}" "$@"

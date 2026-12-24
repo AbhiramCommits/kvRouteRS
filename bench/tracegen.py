@@ -83,6 +83,26 @@ class TraceGenerator:
             })
         return trace
 
+    def rag(self, requests, documents, document_chars, question_chars):
+        """RAG-style traffic: each request asks a new question about a document
+        drawn uniformly at random, with the document in the system prompt."""
+        texts = [
+            f"Document {i}. " + self._text_exact(document_chars) for i in range(documents)
+        ]
+        trace = []
+        for _ in range(requests):
+            i = self.rng.randrange(documents)
+            messages = [
+                {"role": "system", "content": texts[i]},
+                {"role": "user", "content": self._text_exact(question_chars)},
+            ]
+            trace.append({
+                "messages": messages,
+                "blocks": prompt_blocks(messages),
+                "prefix_id": i,
+            })
+        return trace
+
     def multi_turn(self, requests, conversations, turn_chars):
         """`conversations` interleaved dialogues; turn N includes turns 1..N-1
         of the same conversation, so each turn is a prefix of the next."""

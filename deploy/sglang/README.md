@@ -7,12 +7,12 @@ prefix cache, SGLang's default scheduler):
 deploy/sglang/serve.sh
 ```
 
-## Tested version
+## Target version
 
 - **SGLang v0.4.4.post2**, flags `--enable-metrics`, `--mem-fraction-static`.
   RadixAttention needs no flag (it is the default; `--disable-radix-cache`
-  turns it off). Verified against upstream documentation for that release.
-  **Not executed on this machine (no GPU)**.
+  turns it off). Written from the upstream documentation for that release and
+  not yet run.
 
 ## Cache hit metric
 
