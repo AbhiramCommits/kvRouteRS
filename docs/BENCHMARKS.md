@@ -106,6 +106,14 @@ happened. The restarted worker was healthy and routable but received nothing: by
 then the other worker had served every document, so each request scored higher
 there. Affinity recovers only when new prefixes arrive or load builds up.
 
+The router now sends a prompt that no worker knows to the one holding the fewest
+blocks, when load is equal. `bench/results/mock_return/summary.json` compares this with the
+earlier rule (lowest id) on two calibrated mock workers: the second is killed after
+15 s and restarted 5 s later, and a new document replaces the oldest every 40
+requests (`--new-document-every 40`). After its return the worker served 93 of 267
+requests instead of 38 at 5 req/s, and 403 of 1,111 instead of 383 at 20 req/s.
+It has not been repeated on vLLM.
+
 ### Reproduction
 
 ```bash

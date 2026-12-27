@@ -14,6 +14,7 @@ POST /v1/chat/completions
   ├─ 3. RouteDecision:
   │       round_robin  → cyclic over healthy `both`-pool workers
   │       cache_aware  → score = matched_blocks·cache_weight − inflight·load_weight
+  │                      ties → fewest in flight, fewest blocks held, lowest id
   │       disaggregated → two-phase (see below)
   ├─ 4. InflightGuard::acquire(worker)          [atomic; Drop releases]
   ├─ 5. Proxy to worker (reqwest, body streamed through, never buffered)
@@ -114,6 +115,11 @@ the transport layer: the client's SSE stream errors out (the router logs it,
 counts it as a 502, and releases the in-flight guard). In-flight streams are
 not re-routed — replaying a partially-generated completion would require the
 engine-side KV state, which we deliberately do not pretend to have.
+
+**Worker death between probes.** A request that gets no response headers is
+sent once more, to the best remaining worker. The client has seen nothing at
+that point, so the retry is invisible apart from the added latency. Timeouts are
+not retried, because that worker may still be generating.
 
 **Index staleness after eviction.** If the engine evicts blocks the router
 still credits, the request routes to a "hit" that is actually a miss: TTFT

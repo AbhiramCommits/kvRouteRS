@@ -27,11 +27,15 @@ pub struct RouteDecision {
 }
 
 /// Sort key for cache-aware selection: higher score wins; ties break on fewer
-/// in-flight requests, then on lower worker id for determinism.
+/// in-flight requests, then on fewer blocks held, then on lower worker id.
+///
+/// The block count matters for prompts no worker has seen: without it they all go
+/// to the lowest id, and a worker that came back with an empty cache stays idle.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     score: f64,
     in_flight: u64,
+    blocks_held: usize,
     id: WorkerId,
 }
 
@@ -45,6 +49,8 @@ impl Ord for Candidate {
             .unwrap_or(Ordering::Equal)
             // Fewer in-flight requests is better.
             .then_with(|| other.in_flight.cmp(&self.in_flight))
+            // Fewer blocks held is better.
+            .then_with(|| other.blocks_held.cmp(&self.blocks_held))
             // Lower worker id is better.
             .then_with(|| other.id.cmp(&self.id))
     }
@@ -72,7 +78,8 @@ impl Eq for Candidate {}
 ///   still maintained so callers can observe cache reuse.
 /// - `cache_aware`: scores every healthy worker with
 ///   `score = cache_hit_blocks * cache_weight - in_flight * load_weight` and
-///   picks the max, ties broken by fewest in-flight requests then lowest id.
+///   picks the max, ties broken by fewest in-flight requests, then fewest
+///   blocks held, then lowest id.
 /// - `disaggregated`: prefill and decode run on different pools; callers drive
 ///   the two phases explicitly through [`Router::select_in_pool`] plus a
 ///   [`KvTransfer`](crate::KvTransfer) implementation.
@@ -142,8 +149,19 @@ impl Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<RouteDecision, RouterError> {
+        self.select_for_chat_avoiding(request, None)
+    }
+
+    /// [`Router::select_for_chat`], leaving out a worker that just failed the
+    /// same request.
+    pub fn select_for_chat_avoiding(
+        &self,
+        request: &ChatCompletionRequest,
+        avoid: Option<WorkerId>,
+    ) -> Result<RouteDecision, RouterError> {
         let chain = chain_hash(&request.canonical_prompt(), self.block_size);
-        let healthy = self.registry.healthy_workers();
+        let mut healthy = self.registry.healthy_workers();
+        healthy.retain(|worker| Some(worker.id) != avoid);
         if healthy.is_empty() {
             return Err(RouterError::NoHealthyWorkers {
                 policy: self.policy.to_string(),
@@ -202,11 +220,22 @@ impl Router {
     /// the KV blocks arrive via transfer milliseconds later, opening a tiny
     /// mis-route window — never a correctness bug.
     pub fn select_in_pool(&self, pool: Pool, chain: &[u64]) -> Result<RouteDecision, RouterError> {
+        self.select_in_pool_avoiding(pool, chain, None)
+    }
+
+    /// [`Router::select_in_pool`], leaving out a worker that just failed the
+    /// same request.
+    pub fn select_in_pool_avoiding(
+        &self,
+        pool: Pool,
+        chain: &[u64],
+        avoid: Option<WorkerId>,
+    ) -> Result<RouteDecision, RouterError> {
         let candidates: Vec<Worker> = self
             .registry
             .healthy_workers()
             .into_iter()
-            .filter(|worker| worker.pool == pool)
+            .filter(|worker| worker.pool == pool && Some(worker.id) != avoid)
             .collect();
         if candidates.is_empty() {
             return Err(RouterError::NoHealthyWorkersInPool {
@@ -238,6 +267,7 @@ impl Router {
                 let candidate = Candidate {
                     score: self.score_worker(worker.id, matched),
                     in_flight: self.inflight.count(worker.id),
+                    blocks_held: self.prefix_index.blocks_held(worker.id),
                     id: worker.id,
                 };
                 ScoredWorker {
@@ -306,10 +336,7 @@ mod tests {
     fn request(prompt: &str) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: "mock".to_string(),
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: prompt.to_string(),
-            }],
+            messages: vec![ChatMessage::text("user", prompt)],
             max_tokens: None,
             temperature: None,
             stream: false,
@@ -321,42 +348,51 @@ mod tests {
     const TWO_BLOCKS: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
     #[test]
-    fn candidate_ordering_prefers_score_then_load_then_id() {
-        let high_score = Candidate {
-            score: 2.0,
-            in_flight: 5,
-            id: 1,
+    fn candidate_ordering_prefers_score_then_load_then_blocks_then_id() {
+        let candidate = |score, in_flight, blocks_held, id| Candidate {
+            score,
+            in_flight,
+            blocks_held,
+            id,
         };
-        let low_score = Candidate {
-            score: 1.0,
-            in_flight: 0,
-            id: 0,
-        };
-        assert!(high_score > low_score, "score dominates load");
+        assert!(
+            candidate(2.0, 5, 9, 1) > candidate(1.0, 0, 0, 0),
+            "score dominates everything"
+        );
+        assert!(
+            candidate(1.0, 0, 9, 1) > candidate(1.0, 3, 0, 0),
+            "equal score breaks ties on load"
+        );
+        assert!(
+            candidate(1.0, 0, 2, 1) > candidate(1.0, 0, 7, 0),
+            "equal score and load breaks ties on blocks held"
+        );
+        assert!(
+            candidate(1.0, 0, 2, 0) > candidate(1.0, 0, 2, 1),
+            "a full tie goes to the lowest id"
+        );
+    }
 
-        let idle = Candidate {
-            score: 1.0,
-            in_flight: 0,
-            id: 1,
-        };
-        let busy = Candidate {
-            score: 1.0,
-            in_flight: 3,
-            id: 0,
-        };
-        assert!(idle > busy, "equal score breaks ties on load");
+    #[test]
+    fn new_prompts_go_to_a_returned_worker_and_known_ones_stay() {
+        let (router, _) = setup(RoutingPolicy::CacheAware, [Pool::Both; 2], &[0, 1]);
+        let known: Vec<_> = (0..6)
+            .map(|i| request(&format!("known prompt {i}")))
+            .collect();
+        for prompt in &known {
+            router.select_for_chat(prompt).unwrap();
+        }
+        // Worker 1 restarts with an empty cache, and worker 0 takes over.
+        router.prefix_index().remove_worker(1);
+        for prompt in &known {
+            router.select_for_chat_avoiding(prompt, Some(1)).unwrap();
+        }
 
-        let first = Candidate {
-            score: 1.0,
-            in_flight: 0,
-            id: 0,
-        };
-        let second = Candidate {
-            score: 1.0,
-            in_flight: 0,
-            id: 1,
-        };
-        assert!(first > second, "equal score and load breaks ties on id");
+        for prompt in &known {
+            assert_eq!(router.select_for_chat(prompt).unwrap().worker.id, 0);
+        }
+        let first_new = router.select_for_chat(&request("something new")).unwrap();
+        assert_eq!(first_new.worker.id, 1);
     }
 
     #[test]

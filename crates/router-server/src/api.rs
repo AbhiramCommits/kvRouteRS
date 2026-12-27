@@ -12,7 +12,8 @@ use axum::{Json, Router};
 use futures_util::stream::{unfold, Stream, StreamExt};
 use futures_util::TryStreamExt;
 use router_core::{
-    chain_hash, ChatCompletionRequest, InflightGuard, Pool, RouterError, RoutingPolicy, Worker,
+    chain_hash, ChatCompletionRequest, InflightGuard, Pool, RouteDecision, RouterError,
+    RoutingPolicy, Worker, WorkerId,
 };
 use serde_json::{json, Value};
 use tracing::{error, info, info_span, warn, Instrument};
@@ -450,6 +451,86 @@ pub async fn chat_completions(
     .await
 }
 
+/// Send one request to `worker`. `phase` labels the disaggregated phases.
+async fn send_to(
+    state: &AppState,
+    worker: &Worker,
+    request: &ChatCompletionRequest,
+    phase: Option<&str>,
+) -> reqwest::Result<reqwest::Response> {
+    let url = format!("{}/v1/chat/completions", worker.url.trim_end_matches('/'));
+    let mut builder = state.client.post(url).json(request);
+    if let Some(phase) = phase {
+        builder = builder.header("x-router-phase", phase);
+    }
+    builder.send().await
+}
+
+/// The one retry a request gets when a worker dies before the next health probe.
+///
+/// `send` fails only when no response headers arrived, so the client has seen
+/// nothing and a second worker can serve the request. Timeouts are not retried:
+/// that worker may still be generating, and the client has already waited.
+#[derive(Default)]
+struct Retry {
+    failed: Option<(WorkerId, ApiError)>,
+}
+
+impl Retry {
+    fn avoid(&self) -> Option<WorkerId> {
+        self.failed.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Record a failed attempt. `Err` means the request is out of retries.
+    fn note(
+        &mut self,
+        worker: &Worker,
+        policy: RoutingPolicy,
+        error: &reqwest::Error,
+    ) -> Result<(), ApiError> {
+        let failure = ApiError::upstream(worker, error.to_string());
+        if self.failed.is_some() || error.is_timeout() {
+            metrics::record_request(&worker.url, policy, 502);
+            return Err(failure);
+        }
+        warn!(worker = %worker.url, %error, "worker did not answer, trying another");
+        self.failed = Some((worker.id, failure));
+        Ok(())
+    }
+
+    /// Unwrap the selection for the next attempt. If nothing else is available,
+    /// the client gets the first worker's failure.
+    fn select(
+        &mut self,
+        selected: Result<RouteDecision, RouterError>,
+        state: &AppState,
+    ) -> Result<RouteDecision, ApiError> {
+        let policy = state.router.policy();
+        let failed_url = self
+            .avoid()
+            .and_then(|id| state.registry.get(id))
+            .map(|worker| worker.url);
+        match (selected, self.failed.take()) {
+            (Ok(decision), failed) => {
+                if let Some(url) = failed_url {
+                    metrics::record_retry(&url);
+                }
+                self.failed = failed;
+                Ok(decision)
+            }
+            (Err(_), Some((_, failure))) => {
+                metrics::record_request(failed_url.as_deref().unwrap_or("unknown"), policy, 502);
+                Err(failure)
+            }
+            (Err(error), None) => {
+                warn!(%error, "no worker selected");
+                metrics::record_request("unrouted", policy, 503);
+                Err(ApiError::from(error))
+            }
+        }
+    }
+}
+
 /// Route to a single worker and stream the upstream response back unchanged
 /// (`round_robin` and `cache_aware` policies).
 async fn serve_proxied(
@@ -457,32 +538,23 @@ async fn serve_proxied(
     request: &ChatCompletionRequest,
     request_id: &str,
 ) -> Result<Response, ApiError> {
-    let decision = match state.router.select_for_chat(request) {
-        Ok(decision) => decision,
-        Err(error) => {
-            warn!(request_id, %error, "no worker selected");
-            metrics::record_request("unrouted", state.router.policy(), 503);
-            return Err(ApiError::from(error));
+    // Clock starts before the upstream call so TTFT (first body byte) and total
+    // latency include upstream queueing and any retry; otherwise non-streaming
+    // responses, which arrive fully formed, would report a zero TTFT.
+    let started = Instant::now();
+    let mut retry = Retry::default();
+    let (decision, guard, upstream) = loop {
+        let selected = state
+            .router
+            .select_for_chat_avoiding(request, retry.avoid());
+        let decision = retry.select(selected, state)?;
+        let guard = InflightGuard::acquire(&state.router.inflight(), decision.worker.id);
+        match send_to(state, &decision.worker, request, None).await {
+            Ok(upstream) => break (decision, guard, upstream),
+            Err(error) => retry.note(&decision.worker, state.router.policy(), &error)?,
         }
     };
     let worker = decision.worker;
-    let guard = InflightGuard::acquire(&state.router.inflight(), worker.id);
-    let upstream_url = format!("{}/v1/chat/completions", worker.url.trim_end_matches('/'));
-
-    // Clock starts before the upstream call so TTFT (first body byte) and total
-    // latency include upstream queueing; otherwise non-streaming responses,
-    // which arrive fully formed, would report a zero TTFT.
-    let started = Instant::now();
-    let upstream = state
-        .client
-        .post(upstream_url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|error| {
-            metrics::record_request(&worker.url, state.router.policy(), 502);
-            ApiError::upstream(&worker, error.to_string())
-        })?;
 
     if !upstream.status().is_success() {
         error!(
@@ -541,32 +613,21 @@ async fn serve_disaggregated(
     let policy = state.router.policy();
 
     // ---- prefill phase: materialize the KV cache ---------------------------
-    let prefill = state
-        .router
-        .select_in_pool(Pool::Prefill, &chain)
-        .map_err(|error| {
-            warn!(request_id, pool = "prefill", %error, "no worker selected in pool");
-            metrics::record_request("unrouted", policy, 503);
-            ApiError::from(error)
-        })?;
-    let prefill_url = format!(
-        "{}/v1/chat/completions",
-        prefill.worker.url.trim_end_matches('/')
-    );
-    let prefill_ms = {
-        let _guard = InflightGuard::acquire(&state.router.inflight(), prefill.worker.id);
+    let mut retry = Retry::default();
+    let (prefill, prefill_ms) = {
         let started = Instant::now();
-        let prefill_response = state
-            .client
-            .post(prefill_url)
-            .json(request)
-            .header("x-router-phase", "prefill")
-            .send()
-            .await
-            .map_err(|error| {
-                metrics::record_request(&prefill.worker.url, policy, 502);
-                ApiError::upstream(&prefill.worker, error.to_string())
-            })?;
+        let (prefill, _guard, prefill_response) = loop {
+            let selected =
+                state
+                    .router
+                    .select_in_pool_avoiding(Pool::Prefill, &chain, retry.avoid());
+            let prefill = retry.select(selected, state)?;
+            let guard = InflightGuard::acquire(&state.router.inflight(), prefill.worker.id);
+            match send_to(state, &prefill.worker, request, Some("prefill")).await {
+                Ok(response) => break (prefill, guard, response),
+                Err(error) => retry.note(&prefill.worker, policy, &error)?,
+            }
+        };
         if !prefill_response.status().is_success() {
             metrics::record_request(&prefill.worker.url, policy, 502);
             return Err(ApiError::upstream(
@@ -586,48 +647,36 @@ async fn serve_disaggregated(
                 break;
             }
         }
-        started.elapsed().as_millis() as u64
+        (prefill, started.elapsed().as_millis() as u64)
     }; // prefill in-flight guard drops here
 
-    // ---- KV transfer: move the blocks to the decode worker -----------------
-    let decode = state
-        .router
-        .select_in_pool(Pool::Decode, &chain)
-        .map_err(|error| {
-            warn!(request_id, pool = "decode", %error, "no worker selected in pool");
-            metrics::record_request("unrouted", policy, 503);
-            ApiError::from(error)
-        })?;
-    let transfer_started = Instant::now();
-    state
-        .kv_transfer
-        .transfer(prefill.worker.id, decode.worker.id, chain.len())
-        .await
-        .map_err(|error| {
-            metrics::record_request(&decode.worker.url, policy, 502);
-            ApiError::from(error)
-        })?;
-    let kv_transfer_ms = transfer_started.elapsed().as_millis() as u64;
-    metrics::record_kv_transfer(kv_transfer_ms as f64 / 1000.0);
+    // ---- KV transfer, then decode: what the client actually sees -----------
+    // A retry moves the blocks again, because it decodes on another worker.
+    let mut retry = Retry::default();
+    let (decode, guard, started, kv_transfer_ms, decode_response) = loop {
+        let selected = state
+            .router
+            .select_in_pool_avoiding(Pool::Decode, &chain, retry.avoid());
+        let decode = retry.select(selected, state)?;
+        let transfer_started = Instant::now();
+        state
+            .kv_transfer
+            .transfer(prefill.worker.id, decode.worker.id, chain.len())
+            .await
+            .map_err(|error| {
+                metrics::record_request(&decode.worker.url, policy, 502);
+                ApiError::from(error)
+            })?;
+        let kv_transfer_ms = transfer_started.elapsed().as_millis() as u64;
+        metrics::record_kv_transfer(kv_transfer_ms as f64 / 1000.0);
 
-    // ---- decode phase: what the client actually sees -----------------------
-    let guard = InflightGuard::acquire(&state.router.inflight(), decode.worker.id);
-    let started = Instant::now();
-    let decode_url = format!(
-        "{}/v1/chat/completions",
-        decode.worker.url.trim_end_matches('/')
-    );
-    let decode_response = state
-        .client
-        .post(decode_url)
-        .json(request)
-        .header("x-router-phase", "decode")
-        .send()
-        .await
-        .map_err(|error| {
-            metrics::record_request(&decode.worker.url, policy, 502);
-            ApiError::upstream(&decode.worker, error.to_string())
-        })?;
+        let guard = InflightGuard::acquire(&state.router.inflight(), decode.worker.id);
+        let started = Instant::now();
+        match send_to(state, &decode.worker, request, Some("decode")).await {
+            Ok(response) => break (decode, guard, started, kv_transfer_ms, response),
+            Err(error) => retry.note(&decode.worker, policy, &error)?,
+        }
+    };
     if !decode_response.status().is_success() {
         error!(
             request_id,

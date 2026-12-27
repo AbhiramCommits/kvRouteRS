@@ -4,6 +4,7 @@ bench/.venv/
 bench/results/*
 !bench/results/vllm/
 !bench/results/mock_calibrated/
+!bench/results/mock_return/
 bench/results/**/*.log
 python/.venv/
 __pycache__/

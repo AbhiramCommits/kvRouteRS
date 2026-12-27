@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
@@ -59,6 +59,9 @@ pub struct EvictionStats {
 #[derive(Debug)]
 pub struct PrefixIndex {
     shards: Vec<Shard>,
+    /// Blocks each worker is recorded against. Signed because a concurrent
+    /// purge can subtract a block just before `record` has added it.
+    worker_blocks: Mutex<HashMap<WorkerId, i64>>,
 }
 
 impl Default for PrefixIndex {
@@ -76,7 +79,33 @@ impl PrefixIndex {
                     entries: RwLock::new(HashMap::new()),
                 })
                 .collect(),
+            worker_blocks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Apply per-worker changes to the block counts. Called without any shard
+    /// lock held.
+    fn adjust_blocks(&self, changes: impl IntoIterator<Item = (WorkerId, i64)>) {
+        let mut counts = self
+            .worker_blocks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (worker, change) in changes {
+            let count = counts.entry(worker).or_insert(0);
+            *count += change;
+            if *count == 0 {
+                counts.remove(&worker);
+            }
+        }
+    }
+
+    /// Number of blocks `worker` is believed to hold.
+    pub fn blocks_held(&self, worker: WorkerId) -> usize {
+        let counts = self
+            .worker_blocks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        usize::try_from(counts.get(&worker).copied().unwrap_or(0)).unwrap_or(0)
     }
 
     #[inline]
@@ -88,6 +117,7 @@ impl PrefixIndex {
     /// this prompt, or received the blocks via KV transfer).
     pub fn record(&self, worker: WorkerId, chain: &[u64]) {
         let now = Instant::now();
+        let mut added = 0;
         for &hash in chain {
             let mut entries = self
                 .shard(hash)
@@ -100,8 +130,12 @@ impl PrefixIndex {
             });
             if !entry.workers.contains(&worker) {
                 entry.workers.push(worker);
+                added += 1;
             }
             entry.last_touched = now;
+        }
+        if added > 0 {
+            self.adjust_blocks([(worker, added)]);
         }
     }
 
@@ -145,15 +179,21 @@ impl PrefixIndex {
     /// went down and will restart empty), so cache-affinity scoring must not
     /// prefer it until it has genuinely rebuilt that cache.
     pub fn remove_worker(&self, worker: WorkerId) {
+        let mut removed = 0;
         for shard in &self.shards {
             let mut entries = shard
                 .entries
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             entries.retain(|_, entry| {
+                let before = entry.workers.len();
                 entry.workers.retain(|w| *w != worker);
+                removed += (before - entry.workers.len()) as i64;
                 !entry.workers.is_empty()
             });
+        }
+        if removed > 0 {
+            self.adjust_blocks([(worker, -removed)]);
         }
     }
 
@@ -184,18 +224,28 @@ impl PrefixIndex {
     pub fn evict(&self, ttl: Duration, max_entries: usize) -> EvictionStats {
         let now = Instant::now();
         let mut expired = 0usize;
+        let mut evicted: HashMap<WorkerId, i64> = HashMap::new();
         for shard in &self.shards {
             let mut entries = shard
                 .entries
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let before = entries.len();
-            entries.retain(|_, entry| now.duration_since(entry.last_touched) <= ttl);
+            entries.retain(|_, entry| {
+                let keep = now.duration_since(entry.last_touched) <= ttl;
+                if !keep {
+                    for worker in &entry.workers {
+                        *evicted.entry(*worker).or_insert(0) -= 1;
+                    }
+                }
+                keep
+            });
             expired += before - entries.len();
         }
 
         let total = self.len();
         if total <= max_entries {
+            self.adjust_blocks(evicted);
             return EvictionStats {
                 expired,
                 lru_evicted: 0,
@@ -218,16 +268,19 @@ impl PrefixIndex {
 
         let mut lru_evicted = 0usize;
         for (_, hash, shard_index) in oldest.into_iter().take(overflow) {
-            if self.shards[shard_index]
+            let entry = self.shards[shard_index]
                 .entries
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&hash)
-                .is_some()
-            {
+                .remove(&hash);
+            if let Some(entry) = entry {
                 lru_evicted += 1;
+                for worker in entry.workers {
+                    *evicted.entry(worker).or_insert(0) -= 1;
+                }
             }
         }
+        self.adjust_blocks(evicted);
         EvictionStats {
             expired,
             lru_evicted,
@@ -281,6 +334,29 @@ mod tests {
         index.record(0, &chain);
         assert_eq!(index.longest_match(0, &chain), chain.len());
         assert_eq!(index.len(), chain.len());
+    }
+
+    #[test]
+    fn blocks_held_follows_records_purges_and_evictions() {
+        let index = PrefixIndex::new();
+        let (first, second) = (chain("aaaabbbbcccc"), chain("ddddeeee"));
+        index.record(0, &first);
+        index.record(0, &first);
+        index.record(1, &first);
+        index.record(1, &second);
+        assert_eq!(index.blocks_held(0), 3, "recording twice counts once");
+        assert_eq!(index.blocks_held(1), 5);
+        assert_eq!(index.blocks_held(2), 0);
+
+        index.remove_worker(1);
+        assert_eq!(index.blocks_held(1), 0);
+        assert_eq!(index.blocks_held(0), 3);
+
+        index.evict(Duration::from_secs(300), 1);
+        assert_eq!(index.blocks_held(0), 1, "LRU eviction is counted");
+        std::thread::sleep(Duration::from_millis(5));
+        index.evict(Duration::from_millis(1), usize::MAX);
+        assert_eq!(index.blocks_held(0), 0, "TTL expiry is counted");
     }
 
     #[test]

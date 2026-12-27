@@ -17,7 +17,7 @@ pub fn find_cache_hit_rate(text: &str, metric: &str) -> Option<f64> {
         return Some(rate);
     }
     let (hits, queries) = find_cache_counters(text)?;
-    (queries > 0.0).then(|| hits / queries)
+    (queries > 0.0).then_some(hits / queries)
 }
 
 /// vLLM's cumulative `(hit tokens, queried tokens)`, summed over engines.

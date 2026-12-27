@@ -1,13 +1,68 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::hashing::chain_hash;
 
 /// One chat message in the OpenAI request format.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ChatMessage {
-    /// `system`, `user`, or `assistant`.
+    /// `system`, `user`, `assistant`, or `tool`.
     pub role: String,
-    /// Message text.
-    pub content: String,
+    /// Message text, a list of content parts, or null. `None` means the client
+    /// left the field out, which stays distinct from an explicit null.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content: Option<Value>,
+    /// Every other field (`tool_calls`, `tool_call_id`, `name`, ...), forwarded
+    /// unchanged.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Keep an explicit `null` as `Some(Value::Null)`; serde would make it `None`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl ChatMessage {
+    /// A plain-text message.
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(Value::String(content.into())),
+            extra: Map::new(),
+        }
+    }
+
+    /// Append this message's content to the canonical prompt. Text parts read
+    /// the same as plain text. Any other part (an image, say) becomes a short
+    /// fingerprint, so a large attachment does not count as many cached blocks.
+    fn push_content(&self, prompt: &mut String) {
+        match &self.content {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) => prompt.push_str(text),
+            Some(Value::Array(parts)) => {
+                for (index, part) in parts.iter().enumerate() {
+                    if index > 0 {
+                        prompt.push('\n');
+                    }
+                    match part.get("text").and_then(Value::as_str) {
+                        Some(text) => prompt.push_str(text),
+                        None => prompt.push_str(&fingerprint(part)),
+                    }
+                }
+            }
+            Some(other) => prompt.push_str(&fingerprint(other)),
+        }
+    }
+}
+
+fn fingerprint(value: &Value) -> String {
+    let hash = chain_hash(&value.to_string(), usize::MAX);
+    format!("[{:016x}]", hash.first().copied().unwrap_or_default())
 }
 
 /// OpenAI-compatible chat completion request body.
@@ -45,7 +100,8 @@ impl ChatCompletionRequest {
     /// scoring — will disagree between requests. The format is deliberately
     /// simple and stable: one `"role: content"` line per message, joined by
     /// newlines. Roles are included so that "user: X" and "assistant: X"
-    /// exchanges are not mistaken for the same prefix.
+    /// exchanges are not mistaken for the same prefix. Tool calls and other
+    /// extra fields follow the content as JSON.
     pub fn canonical_prompt(&self) -> String {
         let mut prompt = String::new();
         for (index, message) in self.messages.iter().enumerate() {
@@ -54,7 +110,11 @@ impl ChatCompletionRequest {
             }
             prompt.push_str(&message.role);
             prompt.push_str(": ");
-            prompt.push_str(&message.content);
+            message.push_content(&mut prompt);
+            if !message.extra.is_empty() {
+                prompt.push(' ');
+                prompt.push_str(&Value::Object(message.extra.clone()).to_string());
+            }
         }
         prompt
     }
@@ -69,10 +129,7 @@ mod tests {
             model: "mock".to_string(),
             messages: messages
                 .into_iter()
-                .map(|(role, content)| ChatMessage {
-                    role: role.to_string(),
-                    content: content.to_string(),
-                })
+                .map(|(role, content)| ChatMessage::text(role, content))
                 .collect(),
             max_tokens: None,
             temperature: None,
@@ -100,6 +157,53 @@ mod tests {
         let as_user = request(vec![("user", "same words")]);
         let as_assistant = request(vec![("assistant", "same words")]);
         assert_ne!(as_user.canonical_prompt(), as_assistant.canonical_prompt());
+    }
+
+    fn with_messages(messages: Value) -> ChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap()
+    }
+
+    #[test]
+    fn messages_are_forwarded_unchanged() {
+        let messages = serde_json::json!([
+            {"role": "user", "name": "ada", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "assistant", "tool_calls": []},
+            {"role": "tool", "tool_call_id": "c1", "content": "42"}
+        ]);
+        let forwarded = serde_json::to_value(with_messages(messages.clone())).unwrap();
+        assert_eq!(forwarded["messages"], messages);
+    }
+
+    #[test]
+    fn a_text_part_reads_like_plain_text() {
+        let parts =
+            serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]);
+        assert_eq!(with_messages(parts).canonical_prompt(), "user: hi");
+    }
+
+    #[test]
+    fn images_and_tool_calls_change_the_prompt_but_stay_short() {
+        let image = |url: String| {
+            with_messages(serde_json::json!([
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+            ]))
+            .canonical_prompt()
+        };
+        assert_ne!(image("a".repeat(10_000)), image("b".repeat(10_000)));
+        assert!(image("a".repeat(10_000)).len() < 40);
+        let call = |name: &str| {
+            with_messages(serde_json::json!([
+                {"role": "assistant", "content": null, "tool_calls": [{"function": {"name": name}}]}
+            ]))
+            .canonical_prompt()
+        };
+        assert_ne!(call("f"), call("g"));
     }
 
     #[test]

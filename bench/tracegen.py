@@ -83,15 +83,22 @@ class TraceGenerator:
             })
         return trace
 
-    def rag(self, requests, documents, document_chars, question_chars):
+    def rag(self, requests, documents, document_chars, question_chars, new_document_every=0):
         """RAG-style traffic: each request asks a new question about a document
-        drawn uniformly at random, with the document in the system prompt."""
+        drawn uniformly at random, with the document in the system prompt.
+
+        With `new_document_every=n`, every n requests a new document replaces
+        the oldest one in use."""
+        retired = (requests - 1) // new_document_every if new_document_every else 0
         texts = [
-            f"Document {i}. " + self._text_exact(document_chars) for i in range(documents)
+            f"Document {i}. " + self._text_exact(document_chars)
+            for i in range(documents + retired)
         ]
         trace = []
-        for _ in range(requests):
+        for k in range(requests):
             i = self.rng.randrange(documents)
+            if new_document_every:
+                i += k // new_document_every
             messages = [
                 {"role": "system", "content": texts[i]},
                 {"role": "user", "content": self._text_exact(question_chars)},

@@ -100,6 +100,8 @@ async def main():
     parser.add_argument("--restart-after", type=float, default=15.0)
     parser.add_argument("--documents", type=int, default=24)
     parser.add_argument("--document-chars", type=int, default=12000)
+    parser.add_argument("--new-document-every", type=int, default=0,
+                        help="replace the oldest document every N requests (0: never)")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--startup-timeout", type=float, default=400.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -117,7 +119,8 @@ async def main():
             for worker in args.workers:
                 await reset_prefix_cache(client, worker)
         trace = TraceGenerator(args.seed).rag(
-            int(args.rate * args.duration), args.documents, args.document_chars, 120
+            int(args.rate * args.duration), args.documents, args.document_chars, 120,
+            new_document_every=args.new_document_every,
         )
         model = await model_name(args.victim)
         with router_process(
