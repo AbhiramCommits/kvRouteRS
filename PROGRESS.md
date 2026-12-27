@@ -34,7 +34,3 @@ Nothing.
 
 - After a worker returns, cache affinity can leave it idle: it received none of the
   next 1,903 requests. Fixing this means changing the scoring or the tie-break.
-- Requests sent to a dead worker before the next health probe fail with 502; the
-  router does not retry them elsewhere.
-- `ChatMessage` accepts plain-text `content` only: content parts are rejected and
-  `tool_calls` / `name` on a message are dropped when proxied.

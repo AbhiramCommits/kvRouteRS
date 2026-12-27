@@ -274,10 +274,7 @@ impl PyRouter {
         let router = self.get_or_create(policy).map_err(to_py_error)?;
         let request = ChatCompletionRequest {
             model: "python-embedding".to_string(),
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: prompt,
-            }],
+            messages: vec![ChatMessage::text("user", prompt)],
             max_tokens: None,
             temperature: None,
             stream: false,

@@ -67,6 +67,11 @@ mostly vLLM's own startup. **It then received none of the next 1,903 requests**:
 the surviving worker held every cached prefix, so cache affinity kept all
 traffic there and the hit rate stayed at 0.59 instead of 0.93.
 
+That run was before the router had retries. If a worker does not answer, the router
+now sends the request once to the next-best worker, as long as no response has started.
+Timeouts and streams that break midway are not retried. `kvrouter_retries_total`
+counts these. I tested this with stand-in workers, not again on vLLM.
+
 ## The simulator is approximate
 
 `mocks/mock_vllm.py` and `kvrouters_sdk.simulate()` need no GPU. After fitting
@@ -94,9 +99,9 @@ Use it to compare hit rates and tune weights, not to predict TTFT.
 
 - A worker that rejoins an otherwise stable pool can stay idle, as in the
   failure test, until new prefixes arrive or load builds up on the others.
-- Requests sent to a dead worker before the next health probe fail with a 502.
-  They are not retried elsewhere.
-- Message `content` must be plain text; `tool_calls` and `name` are dropped.
+- A request is retried once at most, and never after its response has started.
+- Images and other non-text parts reach the worker unchanged, but for routing they
+  count as one short marker, not as the tokens they use.
 - Affinity trades against balance. Set `load_weight` too low and one worker
   becomes a hot spot; too high and the cache is wasted.
 - If an engine evicts prefixes sooner than the router expects, predicted hits

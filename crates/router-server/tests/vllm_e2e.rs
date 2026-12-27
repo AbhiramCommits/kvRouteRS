@@ -62,14 +62,8 @@ fn request(model: &str, system: &str, suffix: &str) -> ChatCompletionRequest {
     ChatCompletionRequest {
         model: model.to_string(),
         messages: vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: system.to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: suffix.to_string(),
-            },
+            ChatMessage::text("system", system),
+            ChatMessage::text("user", suffix),
         ],
         max_tokens: Some(16),
         temperature: None,

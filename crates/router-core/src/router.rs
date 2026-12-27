@@ -142,8 +142,19 @@ impl Router {
         &self,
         request: &ChatCompletionRequest,
     ) -> Result<RouteDecision, RouterError> {
+        self.select_for_chat_avoiding(request, None)
+    }
+
+    /// [`Router::select_for_chat`], leaving out a worker that just failed the
+    /// same request.
+    pub fn select_for_chat_avoiding(
+        &self,
+        request: &ChatCompletionRequest,
+        avoid: Option<WorkerId>,
+    ) -> Result<RouteDecision, RouterError> {
         let chain = chain_hash(&request.canonical_prompt(), self.block_size);
-        let healthy = self.registry.healthy_workers();
+        let mut healthy = self.registry.healthy_workers();
+        healthy.retain(|worker| Some(worker.id) != avoid);
         if healthy.is_empty() {
             return Err(RouterError::NoHealthyWorkers {
                 policy: self.policy.to_string(),
@@ -202,11 +213,22 @@ impl Router {
     /// the KV blocks arrive via transfer milliseconds later, opening a tiny
     /// mis-route window — never a correctness bug.
     pub fn select_in_pool(&self, pool: Pool, chain: &[u64]) -> Result<RouteDecision, RouterError> {
+        self.select_in_pool_avoiding(pool, chain, None)
+    }
+
+    /// [`Router::select_in_pool`], leaving out a worker that just failed the
+    /// same request.
+    pub fn select_in_pool_avoiding(
+        &self,
+        pool: Pool,
+        chain: &[u64],
+        avoid: Option<WorkerId>,
+    ) -> Result<RouteDecision, RouterError> {
         let candidates: Vec<Worker> = self
             .registry
             .healthy_workers()
             .into_iter()
-            .filter(|worker| worker.pool == pool)
+            .filter(|worker| worker.pool == pool && Some(worker.id) != avoid)
             .collect();
         if candidates.is_empty() {
             return Err(RouterError::NoHealthyWorkersInPool {
@@ -306,10 +328,7 @@ mod tests {
     fn request(prompt: &str) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: "mock".to_string(),
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: prompt.to_string(),
-            }],
+            messages: vec![ChatMessage::text("user", prompt)],
             max_tokens: None,
             temperature: None,
             stream: false,

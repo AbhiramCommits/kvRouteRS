@@ -34,6 +34,10 @@ pub fn register_descriptions() {
         "Chat completion requests by worker, policy and status."
     );
     describe_counter!(
+        "kvrouter_retries_total",
+        "Requests sent to a second worker because the first, labelled here, did not answer."
+    );
+    describe_counter!(
         "kvrouter_cache_hit_blocks",
         "Cache-hit blocks credited to routing decisions (matched prefix length)."
     );
@@ -129,6 +133,11 @@ pub fn record_request(worker: &str, policy: RoutingPolicy, status: u16) {
         "status" => status.to_string()
     )
     .increment(1);
+}
+
+/// Count a request that moved to another worker after `worker` did not answer.
+pub fn record_retry(worker: &str) {
+    counter!("kvrouter_retries_total", "worker" => worker.to_string()).increment(1);
 }
 
 pub fn record_cache_hit_blocks(blocks: u64) {
