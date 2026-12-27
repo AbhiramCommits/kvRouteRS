@@ -72,6 +72,21 @@ now sends the request once to the next-best worker, as long as no response has s
 Timeouts and streams that break midway are not retried. `kvrouter_retries_total`
 counts these. I tested this with stand-in workers, not again on vLLM.
 
+The router now also breaks ties by the fewest blocks held, so a prompt that no
+worker knows goes to the emptiest one. Before, it went to the lowest worker id. On
+the mock workers, with the second worker killed and restarted while new documents
+keep arriving, that worker got:
+
+| Load | Lowest id | Fewest blocks held |
+|---|---:|---:|
+| 5 requests/s | 38 of 267 | 93 of 267 |
+| 20 requests/s | 383 of 1,111 | 403 of 1,111 |
+
+At 20 requests/s it hardly matters, because the difference in load already
+decides. This is one run per cell. It would not have changed the vLLM run above:
+every document there was already known, and known prompts stay with the worker that
+has them cached.
+
 ## The simulator is approximate
 
 `mocks/mock_vllm.py` and `kvrouters_sdk.simulate()` need no GPU. After fitting
@@ -97,8 +112,8 @@ Use it to compare hit rates and tune weights, not to predict TTFT.
 
 ## Limitations
 
-- A worker that rejoins an otherwise stable pool can stay idle, as in the
-  failure test, until new prefixes arrive or load builds up on the others.
+- A worker that rejoins the pool gets new prompts first, but it can still stay idle,
+  as in the failure test, while every prompt that arrives is already cached elsewhere.
 - A request is retried once at most, and never after its response has started.
 - Images and other non-text parts reach the worker unchanged, but for routing they
   count as one short marker, not as the tokens they use.
@@ -171,7 +186,7 @@ vLLM side and backpressure on the transfer queue; see
   to 49 ms. With almost four times the cache per worker, all three policies performed the same.
 - **Medians can hide what doesn't improve.** Chat got faster at the median, but its p99 did not change measurably.
 - **Affinity can starve a healthy worker.** After I killed and restarted a worker, it got none of the next 1,903 requests, because
-  the other one held every cached prefix.
+  the other one held every cached prefix. Sending unknown prompts to the emptiest worker helps only when new prompts arrive.
 - **A mock can be right about one thing and wrong about another.** Mine reproduces the cache hit rates but not latency under load,
   so I use it only for hit rates.
 - **Real engines find integration bugs.** Running vLLM showed that a metric I read no longer existed, that my token counts were

@@ -14,6 +14,7 @@ POST /v1/chat/completions
   ├─ 3. RouteDecision:
   │       round_robin  → cyclic over healthy `both`-pool workers
   │       cache_aware  → score = matched_blocks·cache_weight − inflight·load_weight
+  │                      ties → fewest in flight, fewest blocks held, lowest id
   │       disaggregated → two-phase (see below)
   ├─ 4. InflightGuard::acquire(worker)          [atomic; Drop releases]
   ├─ 5. Proxy to worker (reqwest, body streamed through, never buffered)

@@ -1,0 +1,121 @@
+{
+ "engine": "calibrated mock, 520 cache blocks per worker",
+ "victim": "the second of two workers",
+ "config": {
+  "policy": "cache_aware",
+  "duration": 75.0,
+  "kill_at": 15.0,
+  "restart_after": 5.0,
+  "documents": 36,
+  "document_chars": 12000,
+  "new_document_every": 40,
+  "max_tokens": 32,
+  "seed": 42
+ },
+ "runs": [
+  {
+   "tie_break": "lowest id",
+   "rate": 20.0,
+   "phases": {
+    "before_kill": {
+     "requests": 283,
+     "failed": 2,
+     "served_by_victim": 132
+    },
+    "undetected": {
+     "requests": 37,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "one_worker": {
+     "requests": 69,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "after_return": {
+     "requests": 1111,
+     "failed": 0,
+     "served_by_victim": 383
+    }
+   }
+  },
+  {
+   "tie_break": "fewest blocks held",
+   "rate": 20.0,
+   "phases": {
+    "before_kill": {
+     "requests": 283,
+     "failed": 2,
+     "served_by_victim": 140
+    },
+    "undetected": {
+     "requests": 37,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "one_worker": {
+     "requests": 69,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "after_return": {
+     "requests": 1111,
+     "failed": 0,
+     "served_by_victim": 403
+    }
+   }
+  },
+  {
+   "tie_break": "lowest id",
+   "rate": 5.0,
+   "phases": {
+    "before_kill": {
+     "requests": 84,
+     "failed": 0,
+     "served_by_victim": 22
+    },
+    "undetected": {
+     "requests": 8,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "one_worker": {
+     "requests": 16,
+     "failed": 0,
+     "served_by_victim": 1
+    },
+    "after_return": {
+     "requests": 267,
+     "failed": 0,
+     "served_by_victim": 38
+    }
+   }
+  },
+  {
+   "tie_break": "fewest blocks held",
+   "rate": 5.0,
+   "phases": {
+    "before_kill": {
+     "requests": 84,
+     "failed": 0,
+     "served_by_victim": 42
+    },
+    "undetected": {
+     "requests": 7,
+     "failed": 0,
+     "served_by_victim": 0
+    },
+    "one_worker": {
+     "requests": 17,
+     "failed": 0,
+     "served_by_victim": 1
+    },
+    "after_return": {
+     "requests": 267,
+     "failed": 0,
+     "served_by_victim": 93
+    }
+   }
+  }
+ ]
+}
