@@ -101,7 +101,7 @@ pub fn predicted_cache_hit_rate(worker: &str) -> Option<f64> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (hits, prompts) = *stats.get(worker)?;
-    (prompts > 0).then(|| hits as f64 / prompts as f64)
+    (prompts > 0).then_some(hits as f64 / prompts as f64)
 }
 
 pub fn set_engine_cache_hit_rate(worker: &str, rate: f64) {
